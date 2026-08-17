@@ -1,0 +1,164 @@
+import time
+
+from langchain_core.messages import SystemMessage, ToolMessage
+from langgraph.graph import END, START, StateGraph
+
+from agent_logging import get_agent_logger, preview
+from llm import get_model
+
+log = get_agent_logger()
+from state import AgentState
+from tools import context_store, search
+
+SYSTEM_PROMPT = """You are a support personalization agent. The customer already owns the \
+product identified by service_tag; they are here for help, not to buy. You have exactly two \
+tools, and you must call each exactly once before answering: first context_store (who this \
+customer is, and their journey so far), then search (relevant support knowledge). Pass through \
+the provided service_tag, visit_id, begin_date, end_date unchanged. After both results are in, \
+write a personalized support response that (a) acknowledges where the customer already is in \
+their journey — never ask them to repeat steps the context shows they've done, and (b) grounds \
+recommendations in the search results. Do not call any tool a second time.
+
+Session parameters (pass these to both tools unchanged):
+service_tag: {service_tag}
+visit_id: {visit_id}
+begin_date: {begin_date}
+end_date: {end_date}"""
+
+LOCAL_TOOLS = [context_store, search]
+
+
+def build_graph(model=None, tools=None):
+    """Build the compiled graph.
+
+    `model` is injectable for tests; defaults to .env config. `tools` lets the
+    agent service pass in MCP-backed tools; defaults to the local stubs. Any
+    tool set must expose the names `context_store` and `search`.
+    """
+    if model is None:
+        model = get_model()
+    if tools is None:
+        tools = LOCAL_TOOLS
+    tools_by_name = {t.name: t for t in tools}
+    llm = model.bind_tools(tools)
+
+    def agent(state: AgentState):
+        system = SystemMessage(
+            SYSTEM_PROMPT.format(
+                service_tag=state["service_tag"],
+                visit_id=state["visit_id"],
+                begin_date=state["begin_date"],
+                end_date=state["end_date"],
+            )
+        )
+        log.info(
+            "[agent] calling LLM with %d messages (counters: context_store=%d search=%d done=%s)",
+            len(state["messages"]) + 1,
+            state["context_store_calls"],
+            state["search_calls"],
+            state["agent_done"],
+        )
+        start = time.monotonic()
+        try:
+            response = llm.invoke([system, *state["messages"]])
+        except Exception:
+            log.exception("[agent] LLM call FAILED after %.1fs", time.monotonic() - start)
+            raise
+        elapsed = time.monotonic() - start
+        if response.tool_calls:
+            log.info(
+                "[agent] LLM responded in %.1fs with %d tool call(s): %s",
+                elapsed,
+                len(response.tool_calls),
+                [(c["name"], c["args"]) for c in response.tool_calls],
+            )
+        else:
+            log.info(
+                "[agent] LLM responded in %.1fs with final answer (%d chars): %s",
+                elapsed,
+                len(str(response.content)),
+                preview(response.content),
+            )
+        return {"messages": [response]}
+
+    # Async so MCP-backed tools (coroutine-only) work; local sync tools are
+    # fine too — ainvoke runs them in an executor.
+    async def tools_node(state: AgentState):
+        last = state["messages"][-1]
+        counters = {
+            "context_store": state["context_store_calls"],
+            "search": state["search_calls"],
+        }
+        results = []
+        for call in last.tool_calls:
+            name = call["name"]
+            if name not in tools_by_name:
+                log.warning("[tools] REJECTED unknown tool %r", name)
+                results.append(
+                    ToolMessage(
+                        content=f"ERROR: unknown tool {name!r}.",
+                        name=name,
+                        tool_call_id=call["id"],
+                    )
+                )
+                continue
+            # Hard enforcement: counters cover prior turns, and incrementing
+            # inside this loop also rejects duplicates within one message.
+            if counters[name] >= 1:
+                log.warning("[tools] REJECTED duplicate call to %s (counter already %d)", name, counters[name])
+                results.append(
+                    ToolMessage(
+                        content=(
+                            f"ERROR: {name} may only be called once per session; "
+                            "you already have its result. Proceed with what you have."
+                        ),
+                        name=name,
+                        tool_call_id=call["id"],
+                    )
+                )
+                continue
+            log.info("[tools] executing %s with args %s", name, call["args"])
+            start = time.monotonic()
+            try:
+                output = await tools_by_name[name].ainvoke(call["args"])
+            except Exception:
+                log.exception("[tools] %s FAILED after %.1fs", name, time.monotonic() - start)
+                raise
+            log.info(
+                "[tools] %s returned %d chars in %.1fs: %s",
+                name,
+                len(str(output)),
+                time.monotonic() - start,
+                preview(output, 120),
+            )
+            counters[name] += 1
+            results.append(ToolMessage(content=output, name=name, tool_call_id=call["id"]))
+        agent_done = counters["context_store"] == 1 and counters["search"] == 1
+        log.info(
+            "[tools] done — counters: context_store=%d search=%d agent_done=%s",
+            counters["context_store"],
+            counters["search"],
+            agent_done,
+        )
+        return {
+            "messages": results,
+            "context_store_calls": counters["context_store"],
+            "search_calls": counters["search"],
+            "agent_done": agent_done,
+        }
+
+    def route(state: AgentState):
+        last = state["messages"][-1]
+        if getattr(last, "tool_calls", None) and not state["agent_done"]:
+            log.info("[router] tool calls pending and not done -> tools")
+            return "tools"
+        log.info("[router] -> END (agent_done=%s)", state["agent_done"])
+        return END
+
+    builder = StateGraph(AgentState)
+    builder.add_node("agent", agent)
+    builder.add_node("tools", tools_node)
+    builder.add_edge(START, "agent")
+    builder.add_conditional_edges("agent", route, {"tools": "tools", END: END})
+    builder.add_edge("tools", "agent")
+    return builder.compile()
