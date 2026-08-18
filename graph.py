@@ -90,6 +90,7 @@ def build_graph(model=None, tools=None):
             "search": state["search_calls"],
         }
         results = []
+        state_updates = {}
         for call in last.tool_calls:
             name = call["name"]
             if name not in tools_by_name:
@@ -132,6 +133,10 @@ def build_graph(model=None, tools=None):
                 preview(output, 120),
             )
             counters[name] += 1
+            output_keys = {"context_store": "customer_context", "search": "search_results"}
+            if name in output_keys:
+                content = output if isinstance(output, str) else str(output)
+                state_updates[output_keys[name]] = content
             results.append(ToolMessage(content=output, name=name, tool_call_id=call["id"]))
         agent_done = counters["context_store"] == 1 and counters["search"] == 1
         log.info(
@@ -145,7 +150,25 @@ def build_graph(model=None, tools=None):
             "context_store_calls": counters["context_store"],
             "search_calls": counters["search"],
             "agent_done": agent_done,
+            **state_updates,
         }
+
+    def action(state: AgentState):
+        # Dummy action, fired exactly once when both tool outputs are in.
+        # Placeholder for a real post-context step (e.g. the §10 write-back).
+        log.info("[action] both tool outputs populated — running dummy action")
+        print("=== ACTION: customer_context ===")
+        print(state["customer_context"])
+        print("=== ACTION: search_results ===")
+        print(state["search_results"])
+        return {"action_taken": True}
+
+    def route_after_tools(state: AgentState):
+        both_populated = bool(state["customer_context"]) and bool(state["search_results"])
+        if both_populated and not state["action_taken"]:
+            log.info("[router] both tool outputs populated -> action")
+            return "action"
+        return "agent"
 
     def route(state: AgentState):
         last = state["messages"][-1]
@@ -158,7 +181,9 @@ def build_graph(model=None, tools=None):
     builder = StateGraph(AgentState)
     builder.add_node("agent", agent)
     builder.add_node("tools", tools_node)
+    builder.add_node("action", action)
     builder.add_edge(START, "agent")
     builder.add_conditional_edges("agent", route, {"tools": "tools", END: END})
-    builder.add_edge("tools", "agent")
+    builder.add_conditional_edges("tools", route_after_tools, {"action": "action", "agent": "agent"})
+    builder.add_edge("action", "agent")
     return builder.compile()

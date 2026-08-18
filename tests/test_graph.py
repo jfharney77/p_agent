@@ -51,6 +51,9 @@ def initial_state() -> dict:
     return {
         "messages": [HumanMessage("My laptop won't power on after the update")],
         **ARGS,
+        "customer_context": "",
+        "search_results": "",
+        "action_taken": False,
         "context_store_calls": 0,
         "search_calls": 0,
         "agent_done": False,
@@ -76,6 +79,40 @@ def test_happy_path():
     final = result["messages"][-1]
     assert isinstance(final, AIMessage)
     assert not final.tool_calls
+    # Tool outputs are also captured in their own state keys.
+    assert "FAKE CONTEXT STORE DATA" in result["customer_context"]
+    assert "FAKE SEARCH RESULTS" in result["search_results"]
+    assert result["action_taken"] is True
+
+
+def test_action_prints_once_after_both_tools(capsys):
+    model = ScriptedChatModel(
+        responses=[
+            AIMessage("", tool_calls=[tool_call("context_store", "c1")]),
+            AIMessage("", tool_calls=[tool_call("search", "s1")]),
+            AIMessage("Answer."),
+        ]
+    )
+    result = invoke(model)
+    assert result["action_taken"] is True
+    out = capsys.readouterr().out
+    # Both blobs printed, and the action ran exactly once.
+    assert out.count("=== ACTION: customer_context ===") == 1
+    assert out.count("=== ACTION: search_results ===") == 1
+    assert "FAKE CONTEXT STORE DATA" in out
+    assert "FAKE SEARCH RESULTS" in out
+
+
+def test_action_does_not_fire_with_only_one_tool(capsys):
+    model = ScriptedChatModel(
+        responses=[
+            AIMessage("", tool_calls=[tool_call("context_store", "c1")]),
+            AIMessage("Answering without ever searching."),
+        ]
+    )
+    result = invoke(model)
+    assert result["action_taken"] is False
+    assert "=== ACTION:" not in capsys.readouterr().out
 
 
 def test_duplicate_search_call_is_rejected():
