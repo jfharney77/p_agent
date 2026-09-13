@@ -1,16 +1,76 @@
+"""The two personalization tools and the validation at their trust boundary.
+
+Tool arguments come from LLM output, so every call is validated against the
+strict ToolArgs model before anything runs: fixed formats, length bounds, no
+extra keys, no type coercion. The tools only format strings; nothing reaches
+a shell, the filesystem, or the network.
+"""
+from datetime import date
+from typing import Annotated
+
 from langchain_core.tools import tool
+from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError, model_validator
+
+MAX_WINDOW_DAYS = 366
+
+IsoDate = Annotated[str, StringConstraints(min_length=10, max_length=10, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")]
 
 
-def _validate(service_tag: str, visit_id: str, begin_date: str, end_date: str) -> str | None:
-    args = {
-        "service_tag": service_tag,
-        "visit_id": visit_id,
-        "begin_date": begin_date,
-        "end_date": end_date,
-    }
-    missing = [name for name, value in args.items() if not isinstance(value, str) or not value.strip()]
-    if missing:
-        return f"ERROR: the following arguments must be non-empty strings: {', '.join(missing)}"
+class ToolArgs(BaseModel):
+    """Arguments shared by context_store and search."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    # Dell service tags: 5-7 letters/digits.
+    service_tag: Annotated[str, StringConstraints(min_length=5, max_length=7, pattern=r"^[A-Za-z0-9]+$")]
+    # Visit IDs like v-20260814-001: letters, digits, '-' and '_' only.
+    visit_id: Annotated[str, StringConstraints(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")]
+    begin_date: IsoDate
+    end_date: IsoDate
+
+    @model_validator(mode="after")
+    def check_window(self):
+        try:
+            begin = date.fromisoformat(self.begin_date)
+            end = date.fromisoformat(self.end_date)
+        except ValueError as exc:
+            raise ValueError(f"dates must be real calendar dates (YYYY-MM-DD): {exc}") from None
+        if begin > end:
+            raise ValueError("begin_date must not be after end_date")
+        if (end - begin).days > MAX_WINDOW_DAYS:
+            raise ValueError(f"the date window may span at most {MAX_WINDOW_DAYS} days")
+        return self
+
+
+class InvalidToolArgs(ValueError):
+    """Tool arguments failed ToolArgs validation."""
+
+
+def validate_tool_args(args) -> ToolArgs:
+    """Validate raw tool arguments; raise InvalidToolArgs with a short message.
+
+    The message names each bad field and the rule it broke, but never echoes
+    the rejected value back (it may be huge or hostile).
+    """
+    if not isinstance(args, dict):
+        raise InvalidToolArgs(f"arguments must be an object, got {type(args).__name__}")
+    try:
+        return ToolArgs.model_validate(args)
+    except ValidationError as exc:
+        problems = [
+            f"{'.'.join(str(part) for part in err['loc']) or 'arguments'}: {err['msg']}"
+            for err in exc.errors(include_input=False, include_url=False)
+        ]
+        raise InvalidToolArgs("; ".join(problems)) from None
+
+
+def _validate(service_tag, visit_id, begin_date, end_date) -> str | None:
+    try:
+        validate_tool_args(
+            {"service_tag": service_tag, "visit_id": visit_id, "begin_date": begin_date, "end_date": end_date}
+        )
+    except InvalidToolArgs as exc:
+        return f"ERROR: invalid tool arguments: {exc}"
     return None
 
 

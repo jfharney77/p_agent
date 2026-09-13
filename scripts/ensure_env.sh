@@ -12,6 +12,14 @@ if [[ ! -f .env ]]; then
     cp .env.example .env
 fi
 
+# Shared token between the agent service and the MCP tool server. Generated
+# once and appended; an existing MCP_TOKEN is never changed.
+if ! grep -q '^MCP_TOKEN=' .env; then
+    echo "Generating MCP_TOKEN in .env (shared by mcp_server.py and server.py)."
+    printf '\n# Shared bearer token for the MCP tool server (generated)\nMCP_TOKEN=%s\n' \
+        "$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" >>.env
+fi
+
 if command -v uv >/dev/null 2>&1; then
     uv sync --quiet
     PY_RUN=(uv run)

@@ -19,12 +19,13 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_mcp_adapters.client import MultiServerMCPClient
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
 
 from agent_logging import get_agent_logger, preview
 from graph import LOCAL_TOOLS, build_graph
 from llm import get_model
 from model_status import READY, UNAVAILABLE, ModelStatus
+from tools import InvalidToolArgs, validate_tool_args
 
 load_dotenv()
 logger = logging.getLogger("agent-service")
@@ -38,9 +39,20 @@ HEARTBEAT_SECONDS = float(os.getenv("STATUS_HEARTBEAT_SECONDS", "2"))
 
 
 async def load_tools(app: FastAPI):
+    token = os.getenv("MCP_TOKEN")
+    if not token:
+        app.state.tool_source = "local stubs (MCP_TOKEN not set)"
+        logger.warning("MCP_TOKEN is not set; using local stubs instead of the MCP server")
+        return LOCAL_TOOLS
     try:
         client = MultiServerMCPClient(
-            {"personalization": {"url": MCP_URL, "transport": "streamable_http"}}
+            {
+                "personalization": {
+                    "url": MCP_URL,
+                    "transport": "streamable_http",
+                    "headers": {"Authorization": f"Bearer {token}"},
+                }
+            }
         )
         tools = await client.get_tools()
         app.state.tool_source = f"mcp ({MCP_URL})"
@@ -90,11 +102,28 @@ def create_app(model=None, tools=None, warm_up: bool | None = None) -> FastAPI:
 
 
 class RunRequest(BaseModel):
-    message: str
+    message: str = Field(min_length=1, max_length=4000)
     service_tag: str = "ABC1234"
     visit_id: str = "v-20260814-001"
     begin_date: str = "2026-07-01"
     end_date: str = "2026-08-14"
+
+    @model_validator(mode="after")
+    def check_tool_args(self):
+        # Reject bad session parameters up front with the same rules the tools
+        # enforce, instead of letting every tool call fail mid-run.
+        try:
+            validate_tool_args(
+                {
+                    "service_tag": self.service_tag,
+                    "visit_id": self.visit_id,
+                    "begin_date": self.begin_date,
+                    "end_date": self.end_date,
+                }
+            )
+        except InvalidToolArgs as exc:
+            raise ValueError(str(exc)) from None
+        return self
 
 
 def serialize_message(msg) -> dict:

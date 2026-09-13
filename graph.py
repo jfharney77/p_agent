@@ -11,7 +11,7 @@ from model_status import ModelNotRespondingError, llm_call_timeout, not_respondi
 
 log = get_agent_logger()
 from state import AgentState
-from tools import context_store, search
+from tools import InvalidToolArgs, context_store, search, validate_tool_args
 
 SYSTEM_PROMPT = """You are a support personalization agent. The customer already owns the \
 product identified by service_tag; they are here for help, not to buy. You have exactly two \
@@ -128,6 +128,20 @@ def build_graph(model=None, tools=None, llm_timeout=None):
                             f"ERROR: {name} may only be called once per session; "
                             "you already have its result. Proceed with what you have."
                         ),
+                        name=name,
+                        tool_call_id=call["id"],
+                    )
+                )
+                continue
+            # Trust boundary: the LLM wrote these arguments. Validate before
+            # anything runs; a rejected call does not count against the budget.
+            try:
+                validate_tool_args(call["args"])
+            except InvalidToolArgs as exc:
+                log.warning("[tools] REJECTED %s: invalid arguments (%s)", name, exc)
+                results.append(
+                    ToolMessage(
+                        content=f"ERROR: invalid arguments for {name}: {exc}",
                         name=name,
                         tool_call_id=call["id"],
                     )

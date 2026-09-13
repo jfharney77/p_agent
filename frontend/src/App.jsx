@@ -115,6 +115,11 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(form),
       })
+      if (res.status === 422) {
+        const body = await res.json().catch(() => null)
+        const detail = body?.detail?.map?.((d) => d.msg.replace(/^Value error, /, '')).join('; ')
+        throw new Error(`Check the session details: ${detail || 'some fields are invalid'}`)
+      }
       if (!res.ok || !res.body) throw new Error(`Request failed (${res.status})`)
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
