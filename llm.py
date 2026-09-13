@@ -19,7 +19,9 @@ def get_model():
     provider = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
 
     if provider == "ollama":
-        kwargs = {}
+        # Keep the model loaded between requests so only the startup warm-up
+        # pays the cold-load cost (Ollama's own default unloads after 5 min).
+        kwargs = {"keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "30m")}
         base_url = os.getenv("OLLAMA_BASE_URL")
         if base_url:
             kwargs["base_url"] = base_url

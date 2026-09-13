@@ -256,8 +256,9 @@ button.secondary:hover {
   color: #636363;
 }
 
-.activity .pending::after {
-  content: "…";
+.activity .pending .elapsed {
+  margin-left: 0.5rem;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Dell home recreation (dell-support-us-ifd.png) */

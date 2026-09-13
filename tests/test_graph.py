@@ -1,50 +1,16 @@
 import asyncio
 import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
-from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.errors import GraphRecursionError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from fakes import ARGS, ScriptedChatModel, tool_call  # noqa: E402
 from graph import build_graph  # noqa: E402
-
-ARGS = {
-    "service_tag": "ABC1234",
-    "visit_id": "v-20260814-001",
-    "begin_date": "2026-07-01",
-    "end_date": "2026-08-14",
-}
-
-
-class ScriptedChatModel(BaseChatModel):
-    """Returns a fixed sequence of AIMessages; repeats the last one when exhausted."""
-
-    responses: list[AIMessage]
-    calls: int = 0
-
-    def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
-        base = self.responses[min(self.calls, len(self.responses) - 1)]
-        # Fresh message id per turn, as a real model would produce — otherwise
-        # add_messages dedupes repeated turns instead of appending them.
-        msg = base.model_copy(deep=True, update={"id": f"scripted-{self.calls}"})
-        self.calls += 1
-        return ChatResult(generations=[ChatGeneration(message=msg)])
-
-    def bind_tools(self, tools, **kwargs) -> "ScriptedChatModel":
-        return self
-
-    @property
-    def _llm_type(self) -> str:
-        return "scripted"
-
-
-def tool_call(name: str, call_id: str, args: dict[str, Any] | None = None) -> dict:
-    return {"name": name, "id": call_id, "args": dict(args or ARGS)}
 
 
 def initial_state() -> dict:

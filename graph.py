@@ -1,10 +1,13 @@
+import asyncio
 import time
 
 from langchain_core.messages import SystemMessage, ToolMessage
+from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 
 from agent_logging import get_agent_logger, preview
 from llm import get_model
+from model_status import ModelNotRespondingError, llm_call_timeout, not_responding_message
 
 log = get_agent_logger()
 from state import AgentState
@@ -28,13 +31,21 @@ end_date: {end_date}"""
 LOCAL_TOOLS = [context_store, search]
 
 
-def build_graph(model=None, tools=None):
+def build_graph(model=None, tools=None, llm_timeout=None):
     """Build the compiled graph.
 
     `model` is injectable for tests; defaults to .env config. `tools` lets the
     agent service pass in MCP-backed tools; defaults to the local stubs. Any
-    tool set must expose the names `context_store` and `search`.
+    tool set must expose the names `context_store` and `search`. `llm_timeout`
+    bounds each LLM call (default LLM_CALL_TIMEOUT); exceeding it raises
+    ModelNotRespondingError.
+
+    Nodes emit progress through the LangGraph stream writer
+    ({"type": "status", "phase": "thinking" | "calling_tool", ...}), visible to
+    callers that stream with stream_mode "custom".
     """
+    if llm_timeout is None:
+        llm_timeout = llm_call_timeout()
     if model is None:
         model = get_model()
     if tools is None:
@@ -42,7 +53,7 @@ def build_graph(model=None, tools=None):
     tools_by_name = {t.name: t for t in tools}
     llm = model.bind_tools(tools)
 
-    def agent(state: AgentState):
+    async def agent(state: AgentState):
         system = SystemMessage(
             SYSTEM_PROMPT.format(
                 service_tag=state["service_tag"],
@@ -58,9 +69,13 @@ def build_graph(model=None, tools=None):
             state["search_calls"],
             state["agent_done"],
         )
+        get_stream_writer()({"type": "status", "phase": "thinking"})
         start = time.monotonic()
         try:
-            response = llm.invoke([system, *state["messages"]])
+            response = await asyncio.wait_for(llm.ainvoke([system, *state["messages"]]), llm_timeout)
+        except TimeoutError:
+            log.error("[agent] LLM call TIMED OUT after %.1fs", time.monotonic() - start)
+            raise ModelNotRespondingError(not_responding_message(llm_timeout)) from None
         except Exception:
             log.exception("[agent] LLM call FAILED after %.1fs", time.monotonic() - start)
             raise
@@ -118,6 +133,7 @@ def build_graph(model=None, tools=None):
                     )
                 )
                 continue
+            get_stream_writer()({"type": "status", "phase": "calling_tool", "tool": name})
             log.info("[tools] executing %s with args %s", name, call["args"])
             start = time.monotonic()
             try:

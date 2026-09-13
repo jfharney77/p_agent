@@ -9,6 +9,39 @@ const DEFAULTS = {
   end_date: '2026-08-14',
 }
 
+const PHASES = {
+  queued: 'Queued',
+  loading_model: 'Loading the model. A first load can take a few minutes',
+  thinking: 'Thinking',
+  done: 'Done',
+}
+
+function phaseLabel(status) {
+  if (!status) return 'Starting'
+  if (status.phase === 'calling_tool') return `Calling ${status.tool}`
+  return PHASES[status.phase] || status.phase
+}
+
+function formatElapsed(seconds) {
+  const s = Math.floor(seconds)
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`
+}
+
+function modelSummary(health) {
+  const model = health.model_status
+  const name = health.llm_provider
+  if (!model) return `Connected to ${name}.`
+  if (model.state === 'ready') {
+    return model.load_seconds != null
+      ? `Model ready (${name}, loaded in ${formatElapsed(model.load_seconds)}).`
+      : `Model ready (${name}).`
+  }
+  if (model.state === 'loading') {
+    return `Loading the model (${name}, ${formatElapsed(model.elapsed)} so far). Runs started now wait for it.`
+  }
+  return `Model unavailable: ${model.error}`
+}
+
 export default function App() {
   const [form, setForm] = useState(DEFAULTS)
   const [health, setHealth] = useState(null)
@@ -18,13 +51,23 @@ export default function App() {
   const [showTranscript, setShowTranscript] = useState(false)
   const [activity, setActivity] = useState([])
   const [counters, setCounters] = useState(null)
+  const [status, setStatus] = useState(null)
 
+  // Poll health while the model warms up so the hero shows when it is ready.
+  const modelState = health?.model_status?.state
   useEffect(() => {
-    fetch('/api/health')
-      .then((r) => r.json())
-      .then(setHealth)
-      .catch(() => setHealth(null))
-  }, [])
+    let timer
+    const load = () =>
+      fetch('/api/health')
+        .then((r) => r.json())
+        .then(setHealth)
+        .catch(() => setHealth(null))
+    load()
+    if (modelState === undefined || modelState === 'loading') {
+      timer = setInterval(load, 3000)
+    }
+    return () => clearInterval(timer)
+  }, [modelState])
 
   const set = (key) => (e) => setForm({ ...form, [key]: e.target.value })
 
@@ -34,12 +77,14 @@ export default function App() {
       .join(', ')
 
   function handleEvent(ev, addLine) {
-    if (ev.type === 'tool_call') {
+    if (ev.type === 'status') {
+      setStatus(ev)
+    } else if (ev.type === 'tool_call') {
       addLine({ kind: 'call', text: `Calling ${ev.name} (${argsSummary(ev.args)})` })
     } else if (ev.type === 'tool_result') {
       addLine(
         ev.rejected
-          ? { kind: 'rejected', text: `${ev.name} rejected — already called once this session` }
+          ? { kind: 'rejected', text: `${ev.name} rejected: ${ev.detail.replace(/^ERROR:\s*/, '')}` }
           : { kind: 'result', text: `${ev.name} returned ${ev.chars.toLocaleString()} characters` }
       )
     } else if (ev.type === 'thinking_done') {
@@ -49,7 +94,9 @@ export default function App() {
     } else if (ev.type === 'done') {
       setResult(ev)
     } else if (ev.type === 'error') {
-      throw new Error(ev.detail)
+      const err = new Error(ev.detail)
+      err.code = ev.code
+      throw err
     }
   }
 
@@ -59,7 +106,8 @@ export default function App() {
     setError(null)
     setResult(null)
     setCounters(null)
-    setActivity([{ kind: 'call', text: 'Waiting for the model — a cold load can take a few minutes' }])
+    setStatus(null)
+    setActivity([])
     const addLine = (line) => setActivity((prev) => [...prev, line])
     try {
       const res = await fetch('/api/run/stream', {
@@ -85,7 +133,9 @@ export default function App() {
       }
     } catch (err) {
       setError(
-        `The agent run failed: ${err.message}. Check logs/agent.log for details, then try again.`
+        err.code && err.code.startsWith('model_')
+          ? err.message
+          : `The agent run failed: ${err.message}. Check logs/agent.log for details, then try again.`
       )
     } finally {
       setLoading(false)
@@ -111,7 +161,7 @@ export default function App() {
         <h1>Personalization Agent</h1>
         <p>
           {health
-            ? `Connected — model: ${health.llm_provider}, tools: ${health.tool_source}`
+            ? `${modelSummary(health)} Tools: ${health.tool_source}.`
             : 'The agent service is offline. Start it with scripts/start_all.sh, then reload this page.'}
         </p>
       </section>
@@ -148,7 +198,7 @@ export default function App() {
           </form>
         </div>
 
-        {activity.length > 0 && (
+        {(loading || activity.length > 0) && (
           <div className="card">
             <h2>Agent activity</h2>
             {counters && (
@@ -166,7 +216,12 @@ export default function App() {
                   {line.text}
                 </li>
               ))}
-              {loading && <li className="pending">Working</li>}
+              {loading && (
+                <li className="pending">
+                  {phaseLabel(status)}
+                  {status && <span className="elapsed">{formatElapsed(status.elapsed)}</span>}
+                </li>
+              )}
             </ul>
           </div>
         )}
