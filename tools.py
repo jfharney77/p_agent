@@ -14,6 +14,10 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError, 
 MAX_WINDOW_DAYS = 366
 
 IsoDate = Annotated[str, StringConstraints(min_length=10, max_length=10, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")]
+# Dell service tags: 5-7 letters/digits.
+ServiceTag = Annotated[str, StringConstraints(min_length=5, max_length=7, pattern=r"^[A-Za-z0-9]+$")]
+# Visit IDs like v-20260814-001: letters, digits, '-' and '_' only.
+VisitId = Annotated[str, StringConstraints(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")]
 
 
 class ToolArgs(BaseModel):
@@ -21,10 +25,8 @@ class ToolArgs(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    # Dell service tags: 5-7 letters/digits.
-    service_tag: Annotated[str, StringConstraints(min_length=5, max_length=7, pattern=r"^[A-Za-z0-9]+$")]
-    # Visit IDs like v-20260814-001: letters, digits, '-' and '_' only.
-    visit_id: Annotated[str, StringConstraints(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")]
+    service_tag: ServiceTag
+    visit_id: VisitId
     begin_date: IsoDate
     end_date: IsoDate
 

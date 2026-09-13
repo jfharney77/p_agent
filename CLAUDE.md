@@ -19,6 +19,10 @@ The frontend follows the Dell clean design language — the skill lives in `.cla
 
 LLM selection lives in `.env` (see `.env.example`): `LLM_PROVIDER` = `ollama` (default, model `qwen2.5`) | `openai` | `anthropic`, with per-provider model/key vars. Under WSL, Ollama runs on the Windows host — `OLLAMA_BASE_URL` in `.env` points at the host IP (`ip route show default`), which can change across WSL restarts.
 
+## Customer data
+
+`profile_store.py` is the only place customer state persists: the graph's `action` node saves the context store's profile fields to `data/profiles/<hash>.json` when the graph is built with a `profile_store` (the agent service does; tests and `main.py` don't). Removed fields are suppressed before the LLM sees them. `docs/data.md` is the inventory of every field, its retention, and its deletion path; update it with any change to what is kept. The UI's profile card is `frontend/src/Profile.jsx`.
+
 ## Spec
 
 `personalization-agent-spec.md` is the source of truth for state shape, graph topology, tool signatures, the system prompt, and acceptance criteria. The implementation follows its layout: `state.py`, `tools.py`, `graph.py`, `llm.py` (provider selection), `main.py`.
@@ -41,4 +45,4 @@ Unit tests must use a fake/scripted chat model (LangChain `GenericFakeChatModel`
 
 ## Scope discipline
 
-v1 is intentionally generic. Do not add structured tool outputs, streaming, session persistence, real backends, or extra tools — §10 lists these as future hooks to not preclude, but not build.
+v1 is intentionally generic. Do not add structured tool outputs, real backends, or extra tools — §10 lists these as future hooks to not preclude, but not build.

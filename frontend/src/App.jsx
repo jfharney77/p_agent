@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import DellHome from './DellHome.jsx'
+import Profile from './Profile.jsx'
 
 const DEFAULTS = {
   message: "My laptop won't power on after the update",
@@ -52,6 +53,7 @@ export default function App() {
   const [activity, setActivity] = useState([])
   const [counters, setCounters] = useState(null)
   const [status, setStatus] = useState(null)
+  const [profileVersion, setProfileVersion] = useState(0)
 
   // Poll health while the model warms up so the hero shows when it is ready.
   const modelState = health?.model_status?.state
@@ -93,6 +95,7 @@ export default function App() {
       setCounters(ev)
     } else if (ev.type === 'done') {
       setResult(ev)
+      setProfileVersion((v) => v + 1)
     } else if (ev.type === 'error') {
       const err = new Error(ev.detail)
       err.code = ev.code
@@ -232,6 +235,8 @@ export default function App() {
         )}
 
         {error && <p className="error">{error}</p>}
+
+        <Profile serviceTag={form.service_tag} version={profileVersion} />
 
         {result && (
           <div className="card">

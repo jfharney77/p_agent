@@ -7,6 +7,7 @@ from langgraph.graph import END, START, StateGraph
 
 from agent_logging import get_agent_logger, preview
 from llm import get_model
+from profile_store import drop_fields, text_of
 from model_status import ModelNotRespondingError, llm_call_timeout, not_responding_message
 
 log = get_agent_logger()
@@ -31,14 +32,17 @@ end_date: {end_date}"""
 LOCAL_TOOLS = [context_store, search]
 
 
-def build_graph(model=None, tools=None, llm_timeout=None):
+def build_graph(model=None, tools=None, llm_timeout=None, profile_store=None):
     """Build the compiled graph.
 
     `model` is injectable for tests; defaults to .env config. `tools` lets the
     agent service pass in MCP-backed tools; defaults to the local stubs. Any
     tool set must expose the names `context_store` and `search`. `llm_timeout`
     bounds each LLM call (default LLM_CALL_TIMEOUT); exceeding it raises
-    ModelNotRespondingError.
+    ModelNotRespondingError. `profile_store` (a ProfileStore) turns on
+    personalization memory: fields the customer removed are dropped from
+    context_store output before the LLM sees it, and the action node saves
+    the profile. Without it nothing about the customer outlives the run.
 
     Nodes emit progress through the LangGraph stream writer
     ({"type": "status", "phase": "thinking" | "calling_tool", ...}), visible to
@@ -163,11 +167,14 @@ def build_graph(model=None, tools=None, llm_timeout=None):
                 preview(output, 120),
             )
             counters[name] += 1
+            content = text_of(output)
+            if name == "context_store" and profile_store is not None:
+                # Fields the customer removed never reach the model.
+                content = drop_fields(content, profile_store.suppressed(state["service_tag"]))
             output_keys = {"context_store": "customer_context", "search": "search_results"}
             if name in output_keys:
-                content = output if isinstance(output, str) else str(output)
                 state_updates[output_keys[name]] = content
-            results.append(ToolMessage(content=output, name=name, tool_call_id=call["id"]))
+            results.append(ToolMessage(content=content, name=name, tool_call_id=call["id"]))
         agent_done = counters["context_store"] == 1 and counters["search"] == 1
         log.info(
             "[tools] done — counters: context_store=%d search=%d agent_done=%s",
@@ -191,6 +198,9 @@ def build_graph(model=None, tools=None, llm_timeout=None):
         print(state["customer_context"])
         print("=== ACTION: search_results ===")
         print(state["search_results"])
+        if profile_store is not None:
+            profile_store.record(state["service_tag"], state["visit_id"], state["customer_context"])
+            log.info("[action] saved customer profile")
         return {"action_taken": True}
 
     def route_after_tools(state: AgentState):

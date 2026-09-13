@@ -25,6 +25,7 @@ from agent_logging import get_agent_logger, preview
 from graph import LOCAL_TOOLS, build_graph
 from llm import get_model
 from model_status import READY, UNAVAILABLE, ModelStatus
+from profile_store import ProfileStore
 from tools import InvalidToolArgs, validate_tool_args
 
 load_dotenv()
@@ -64,16 +65,22 @@ async def load_tools(app: FastAPI):
     return tools
 
 
-def create_app(model=None, tools=None, warm_up: bool | None = None) -> FastAPI:
-    """Build the service. `model` and `tools` are injectable for tests."""
+def create_app(model=None, tools=None, warm_up: bool | None = None, profile_store=None) -> FastAPI:
+    """Build the service. `model`, `tools`, and `profile_store` are injectable for tests."""
     if warm_up is None:
         warm_up = os.getenv("MODEL_WARMUP", "1") != "0"
+    if profile_store is None:
+        profile_store = ProfileStore()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         status = ModelStatus()
         app.state.model_status = status
         app.state.graph = None
+        app.state.profiles = profile_store
+        cleared = profile_store.purge_expired()
+        if cleared:
+            agent_log.info("[profile] cleared %d profile(s) past retention", cleared)
         if tools is None:
             loaded_tools = await load_tools(app)
         else:
@@ -86,7 +93,7 @@ def create_app(model=None, tools=None, warm_up: bool | None = None) -> FastAPI:
             logger.error("Could not build the chat model: %s", exc)
             status.mark_unavailable(exc)
         else:
-            app.state.graph = build_graph(chat_model, tools=loaded_tools)
+            app.state.graph = build_graph(chat_model, tools=loaded_tools, profile_store=profile_store)
             if warm_up:
                 agent_log.info("[warmup] loading model in the background")
                 warm_task = asyncio.create_task(status.warm_up(chat_model))
@@ -168,6 +175,31 @@ def register_routes(app: FastAPI):
             "tool_source": app.state.tool_source,
             "model_status": app.state.model_status.snapshot(),
         }
+
+    def profile_call(fn, *args):
+        try:
+            return fn(*args)
+        except InvalidToolArgs as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.get("/api/profile/{service_tag}")
+    async def get_profile(service_tag: str):
+        """Everything the agent currently retains about this customer."""
+        return profile_call(app.state.profiles.view, service_tag)
+
+    @app.delete("/api/profile/{service_tag}/fields/{field}")
+    async def remove_profile_field(service_tag: str, field: str):
+        """Forget one field; it is not used or learned again."""
+        removed = profile_call(app.state.profiles.remove_field, service_tag, field)
+        agent_log.info("[profile] customer removed one field")
+        return {"removed": removed, "profile": app.state.profiles.view(service_tag)}
+
+    @app.delete("/api/profile/{service_tag}")
+    async def delete_profile(service_tag: str):
+        """Delete everything retained about this customer."""
+        deleted = profile_call(app.state.profiles.delete, service_tag)
+        agent_log.info("[profile] customer deleted their profile")
+        return {"deleted": deleted, "profile": app.state.profiles.view(service_tag)}
 
     @app.post("/api/run")
     async def run(req: RunRequest):
