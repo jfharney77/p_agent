@@ -20,4 +20,19 @@ dependencies = [
 [dependency-groups]
 dev = [
     "pytest>=8.0",
+    "ruff>=0.16.7",
 ]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["frontend"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["agent_logging", "graph", "llm", "mcp_server", "model_status", "profile_store", "server", "state", "tools", "fakes"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

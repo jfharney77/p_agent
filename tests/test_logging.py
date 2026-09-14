@@ -13,7 +13,8 @@ from fakes import ARGS, ScriptedChatModel, SlowChatModel, happy_script
 from graph import LOCAL_TOOLS
 from profile_store import ProfileStore, subject_id
 
-_spec = importlib.util.spec_from_file_location("replay", Path(__file__).resolve().parent.parent / "scripts" / "replay.py")
+_REPLAY = Path(__file__).resolve().parent.parent / "scripts" / "replay.py"
+_spec = importlib.util.spec_from_file_location("replay", _REPLAY)
 replay = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(replay)
 
@@ -148,7 +149,8 @@ def test_failed_run_is_reconstructable(monkeypatch, tmp_path):
 
 def test_replay_reads_rotated_files_in_order(tmp_path):
     base = tmp_path / "agent.jsonl"
-    older = {"run_id": "r1", "seq": 1, "ts": "2026-09-01T00:00:00+00:00", "event": "run_start", "message": "", "data": {}}
+    older = {"run_id": "r1", "seq": 1, "ts": "2026-09-01T00:00:00+00:00", "event": "run_start",
+             "message": "", "data": {}}
     newer = {"run_id": "r1", "seq": 2, "ts": "2026-09-01T00:00:01+00:00", "event": "run_end", "message": "",
              "data": {"elapsed": 1.0, "agent_done": True, "counters": {}, "response": "ok"}}
     (tmp_path / "agent.jsonl.1").write_text(json.dumps(older) + "\n")

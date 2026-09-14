@@ -158,6 +158,10 @@ class ProfileStore:
         tmp.write_text(json.dumps(data, indent=2))
         tmp.replace(path)
 
+    @staticmethod
+    def _empty(service_tag: str) -> dict:
+        return {"service_tag": check_service_tag(service_tag), "fields": {}, "suppressed": []}
+
     def _expired(self, data: dict) -> bool:
         updated = datetime.fromisoformat(data["updated_at"])
         return self.clock() - updated > timedelta(days=self.retention)
@@ -169,7 +173,7 @@ class ProfileStore:
     def record(self, service_tag: str, visit_id: str, customer_context: str) -> dict:
         """Save what this run's context_store output says about the customer."""
         now = self.clock().isoformat()
-        data = self._load(service_tag) or {"service_tag": check_service_tag(service_tag), "fields": {}, "suppressed": []}
+        data = self._load(service_tag) or self._empty(service_tag)
         suppressed = set(data.get("suppressed", []))
         for name, value in parse_profile_fields(customer_context).items():
             if name in suppressed:
@@ -203,7 +207,7 @@ class ProfileStore:
         """Forget one field and stop learning or using it."""
         if not isinstance(name, str) or not FIELD_NAME.fullmatch(name):
             raise InvalidToolArgs("field names are lowercase letters, digits, and underscores")
-        data = self._load(service_tag) or {"service_tag": check_service_tag(service_tag), "fields": {}, "suppressed": []}
+        data = self._load(service_tag) or self._empty(service_tag)
         existed = data["fields"].pop(name, None) is not None
         data["suppressed"] = sorted(set(data.get("suppressed", [])) | {name})
         data.setdefault("updated_at", self.clock().isoformat())

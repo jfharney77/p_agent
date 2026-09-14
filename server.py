@@ -258,7 +258,7 @@ def register_routes(app: FastAPI):
                 result = await app.state.graph.ainvoke(initial_state(req), {"recursion_limit": 10})
             except Exception as exc:
                 log_run_error(run_id, start, exc)
-                raise HTTPException(status_code=500, detail={"code": error_code(exc), "message": str(exc)})
+                raise HTTPException(status_code=500, detail={"code": error_code(exc), "message": str(exc)}) from exc
             log_run_end(req, run_id, start, result)
         return {
             "response": result["messages"][-1].content,
