@@ -21,17 +21,17 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from pydantic import BaseModel, Field, model_validator
 
-from agent_logging import get_agent_logger, preview
+from agent_logging import get_agent_logger, log_event, purge_subject, run_context
 from graph import LOCAL_TOOLS, build_graph
 from llm import get_model
 from model_status import READY, UNAVAILABLE, ModelStatus
-from profile_store import ProfileStore
+from profile_store import ProfileStore, redact_user_state, subject_id
 from tools import InvalidToolArgs, validate_tool_args
 
 load_dotenv()
 logger = logging.getLogger("agent-service")
 logging.basicConfig(level=logging.INFO)
-agent_log = get_agent_logger()
+get_agent_logger()
 
 MCP_URL = os.getenv("MCP_URL", "http://localhost:8100/mcp")
 # Seconds between repeated status events while nothing else happens, so the
@@ -80,7 +80,7 @@ def create_app(model=None, tools=None, warm_up: bool | None = None, profile_stor
         app.state.profiles = profile_store
         cleared = profile_store.purge_expired()
         if cleared:
-            agent_log.info("[profile] cleared %d profile(s) past retention", cleared)
+            log_event("profile_retention", f"cleared {cleared} profile(s) past retention", cleared=cleared)
         if tools is None:
             loaded_tools = await load_tools(app)
         else:
@@ -95,7 +95,7 @@ def create_app(model=None, tools=None, warm_up: bool | None = None, profile_stor
         else:
             app.state.graph = build_graph(chat_model, tools=loaded_tools, profile_store=profile_store)
             if warm_up:
-                agent_log.info("[warmup] loading model in the background")
+                log_event("warmup_start", "loading model in the background")
                 warm_task = asyncio.create_task(status.warm_up(chat_model))
             else:
                 status.mark_ready()
@@ -166,6 +166,43 @@ def error_code(exc: Exception) -> str:
     return getattr(exc, "code", "run_failed")
 
 
+def log_run_start(app: FastAPI, req: RunRequest, run_id: str, mode: str):
+    tag = req.service_tag
+    log_event(
+        "run_start",
+        f"run {run_id} started ({mode}, tools: {app.state.tool_source})",
+        mode=mode,
+        customer_message=redact_user_state(req.message, tag),
+        visit_id=req.visit_id,
+        begin_date=req.begin_date,
+        end_date=req.end_date,
+        tool_source=app.state.tool_source,
+        llm_provider=os.getenv("LLM_PROVIDER", "ollama"),
+    )
+
+
+def log_run_end(req: RunRequest, run_id: str, start: float, result: dict):
+    log_event(
+        "run_end",
+        f"run {run_id} finished in {time.monotonic() - start:.1f}s (agent_done={result['agent_done']})",
+        elapsed=round(time.monotonic() - start, 3),
+        agent_done=result["agent_done"],
+        counters={"context_store": result["context_store_calls"], "search": result["search_calls"]},
+        response=redact_user_state(str(result["messages"][-1].content), req.service_tag),
+    )
+
+
+def log_run_error(run_id: str, start: float, exc: Exception):
+    log_event(
+        "run_error",
+        f"run {run_id} failed after {time.monotonic() - start:.1f}s: {error_code(exc)}",
+        level=logging.ERROR,
+        exc_info=(type(exc), exc, exc.__traceback__),
+        code=error_code(exc),
+        elapsed=round(time.monotonic() - start, 3),
+    )
+
+
 def register_routes(app: FastAPI):
     @app.get("/api/health")
     async def health():
@@ -191,15 +228,21 @@ def register_routes(app: FastAPI):
     async def remove_profile_field(service_tag: str, field: str):
         """Forget one field; it is not used or learned again."""
         removed = profile_call(app.state.profiles.remove_field, service_tag, field)
-        agent_log.info("[profile] customer removed one field")
+        log_event("profile_field_removed", "customer removed one profile field", field=field)
         return {"removed": removed, "profile": app.state.profiles.view(service_tag)}
 
     @app.delete("/api/profile/{service_tag}")
     async def delete_profile(service_tag: str):
         """Delete everything retained about this customer."""
         deleted = profile_call(app.state.profiles.delete, service_tag)
-        agent_log.info("[profile] customer deleted their profile")
-        return {"deleted": deleted, "profile": app.state.profiles.view(service_tag)}
+        # The customer's runs in the structured log go too.
+        log_entries = purge_subject(subject_id(service_tag))
+        log_event("profile_deleted", f"customer deleted their profile ({log_entries} log entries removed)")
+        return {
+            "deleted": deleted,
+            "log_entries_removed": log_entries,
+            "profile": app.state.profiles.view(service_tag),
+        }
 
     @app.post("/api/run")
     async def run(req: RunRequest):
@@ -208,30 +251,15 @@ def register_routes(app: FastAPI):
         await status.wait_settled()
         if status.state != READY:
             raise HTTPException(status_code=503, detail={"code": status.error_code, "message": status.error})
-        agent_log.info(
-            "=== run %s START — message=%r service_tag=%s visit_id=%s window=%s..%s (tools: %s) ===",
-            run_id,
-            preview(req.message, 120),
-            req.service_tag,
-            req.visit_id,
-            req.begin_date,
-            req.end_date,
-            app.state.tool_source,
-        )
         start = time.monotonic()
-        try:
-            result = await app.state.graph.ainvoke(initial_state(req), {"recursion_limit": 10})
-        except Exception as exc:
-            agent_log.exception("=== run %s FAILED after %.1fs ===", run_id, time.monotonic() - start)
-            raise HTTPException(status_code=500, detail={"code": error_code(exc), "message": str(exc)})
-        agent_log.info(
-            "=== run %s END in %.1fs — agent_done=%s counters: context_store=%d search=%d ===",
-            run_id,
-            time.monotonic() - start,
-            result["agent_done"],
-            result["context_store_calls"],
-            result["search_calls"],
-        )
+        with run_context(run_id, subject_id(req.service_tag)):
+            log_run_start(app, req, run_id, "blocking")
+            try:
+                result = await app.state.graph.ainvoke(initial_state(req), {"recursion_limit": 10})
+            except Exception as exc:
+                log_run_error(run_id, start, exc)
+                raise HTTPException(status_code=500, detail={"code": error_code(exc), "message": str(exc)})
+            log_run_end(req, run_id, start, result)
         return {
             "response": result["messages"][-1].content,
             "agent_done": result["agent_done"],
@@ -277,23 +305,30 @@ def register_routes(app: FastAPI):
                 yield sse({"type": "error", "code": status.error_code, "detail": status.error})
                 return
 
-            agent_log.info(
-                "=== run %s START (stream) — message=%r service_tag=%s visit_id=%s window=%s..%s (tools: %s) ===",
-                run_id, preview(req.message, 120), req.service_tag, req.visit_id,
-                req.begin_date, req.end_date, app.state.tool_source,
-            )
             queue: asyncio.Queue = asyncio.Queue()
 
             async def pump():
-                try:
-                    async for item in app.state.graph.astream(
-                        initial_state(req), {"recursion_limit": 10}, stream_mode=["values", "custom"]
-                    ):
-                        await queue.put(item)
-                except Exception as exc:
-                    await queue.put(("error", exc))
-                else:
-                    await queue.put(("end", None))
+                # Runs in its own task, so the run context tags every entry
+                # the graph logs without spanning the generator's yields.
+                with run_context(run_id, subject_id(req.service_tag)):
+                    final = None
+                    try:
+                        log_run_start(app, req, run_id, "stream")
+                        async for item in app.state.graph.astream(
+                            initial_state(req), {"recursion_limit": 10}, stream_mode=["values", "custom"]
+                        ):
+                            if item[0] == "values":
+                                final = item[1]
+                            await queue.put(item)
+                    except asyncio.CancelledError:
+                        log_event("run_cancelled", f"run {run_id} cancelled", level=logging.WARNING)
+                        raise
+                    except Exception as exc:
+                        log_run_error(run_id, start, exc)
+                        await queue.put(("error", exc))
+                    else:
+                        log_run_end(req, run_id, start, final)
+                        await queue.put(("end", None))
 
             task = asyncio.create_task(pump())
             phase = {"phase": "thinking"}
@@ -309,9 +344,6 @@ def register_routes(app: FastAPI):
                     if mode == "end":
                         break
                     if mode == "error":
-                        agent_log.error(
-                            "=== run %s FAILED after %.1fs: %s ===", run_id, time.monotonic() - start, chunk
-                        )
                         yield sse({"type": "error", "code": error_code(chunk), "detail": str(chunk)})
                         return
                     if mode == "custom":
@@ -347,11 +379,6 @@ def register_routes(app: FastAPI):
             finally:
                 if not task.done():
                     task.cancel()
-            agent_log.info(
-                "=== run %s END in %.1fs — agent_done=%s counters: context_store=%d search=%d ===",
-                run_id, time.monotonic() - start, final_state["agent_done"],
-                final_state["context_store_calls"], final_state["search_calls"],
-            )
             yield status_event("done")
             yield sse({
                 "type": "done",

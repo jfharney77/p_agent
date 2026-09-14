@@ -9,7 +9,7 @@ Uses `uv` for everything (deps in `pyproject.toml`, locked in `uv.lock`):
 - `uv sync` — install dependencies
 - `uv run pytest tests/ -v` — run tests (no live LLM needed; a single test: `uv run pytest tests/test_graph.py::test_happy_path`)
 - `uv run python main.py` — run the CLI demo against the configured LLM
-- `./scripts/start_all.sh` / `./scripts/stop_all.sh` — start/stop the full web stack: MCP tool server (port 8100), FastAPI agent service (port 8101), React/Vite UI (port 5173, proxies `/api` to 8101). Individual services: `scripts/start_mcp.sh`, `scripts/start_backend.sh`, `scripts/start_frontend.sh`. Background logs land in `logs/`; all agent activity (LLM calls, tool calls, routing, timings) is logged to `logs/agent.log` via `agent_logging.py`.
+- `./scripts/start_all.sh` / `./scripts/stop_all.sh` — start/stop the full web stack: MCP tool server (port 8100), FastAPI agent service (port 8101), React/Vite UI (port 5173, proxies `/api` to 8101). Individual services: `scripts/start_mcp.sh`, `scripts/start_backend.sh`, `scripts/start_frontend.sh`. Background logs land in `logs/`; all agent activity is logged as JSON lines to `logs/agent.jsonl` via `agent_logging.py` (`run_id`, `subject`, `seq`, `node`, `step`, `event`, plus full redacted prompts/responses on `llm_call`); the console gets short content-free lines. `uv run python scripts/replay.py <run_id>` (or `--list`, `--full`, `--state-json`) rebuilds a run from the log. Log with `log_event(...)` inside `run_context(run_id, subject_id(service_tag))`, and pass customer text through `profile_store.redact_user_state`.
 
 The frontend follows the Dell clean design language — the skill lives in `.claude/skills/dell-clean-design/`; apply it to any UI change.
 

@@ -1,16 +1,16 @@
 import asyncio
+import logging
 import time
 
 from langchain_core.messages import SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 
-from agent_logging import get_agent_logger, preview
+from agent_logging import graph_position, log_event
 from llm import get_model
-from profile_store import drop_fields, text_of
 from model_status import ModelNotRespondingError, llm_call_timeout, not_responding_message
-
-log = get_agent_logger()
+from profile_store import drop_fields, redact_user_state, text_of
 from state import AgentState
 from tools import InvalidToolArgs, context_store, search, validate_tool_args
 
@@ -32,6 +32,29 @@ end_date: {end_date}"""
 LOCAL_TOOLS = [context_store, search]
 
 
+def log_message(msg, service_tag: str) -> dict:
+    """A message as logged: role, full content, tool calls, with user state redacted.
+
+    Uses the Context Visualizer's state.json message shape (role = message type)."""
+    entry = {"role": msg.type, "content": redact_user_state(text_of(msg.content), service_tag)}
+    tool_calls = getattr(msg, "tool_calls", None)
+    if tool_calls:
+        entry["tool_calls"] = [
+            {"name": c["name"], "id": c.get("id"), "args": redact_args(c["args"], service_tag)}
+            for c in tool_calls
+        ]
+    if isinstance(msg, ToolMessage):
+        entry["tool_name"] = msg.name
+        entry["tool_call_id"] = msg.tool_call_id
+    return entry
+
+
+def redact_args(args, service_tag: str):
+    if not isinstance(args, dict):
+        return redact_user_state(str(args), service_tag)
+    return {k: redact_user_state(v, service_tag) if isinstance(v, str) else v for k, v in args.items()}
+
+
 def build_graph(model=None, tools=None, llm_timeout=None, profile_store=None):
     """Build the compiled graph.
 
@@ -46,18 +69,21 @@ def build_graph(model=None, tools=None, llm_timeout=None, profile_store=None):
 
     Nodes emit progress through the LangGraph stream writer
     ({"type": "status", "phase": "thinking" | "calling_tool", ...}), visible to
-    callers that stream with stream_mode "custom".
+    callers that stream with stream_mode "custom". Every node logs structured
+    events (agent_logging.log_event) tagged with its node name and step.
     """
-    if llm_timeout is None:
-        llm_timeout = llm_call_timeout()
     if model is None:
         model = get_model()
     if tools is None:
         tools = LOCAL_TOOLS
+    if llm_timeout is None:
+        llm_timeout = llm_call_timeout()
     tools_by_name = {t.name: t for t in tools}
     llm = model.bind_tools(tools)
 
-    async def agent(state: AgentState):
+    async def agent(state: AgentState, config: RunnableConfig):
+        pos = graph_position(config)
+        tag = state["service_tag"]
         system = SystemMessage(
             SYSTEM_PROMPT.format(
                 service_tag=state["service_tag"],
@@ -66,43 +92,51 @@ def build_graph(model=None, tools=None, llm_timeout=None, profile_store=None):
                 end_date=state["end_date"],
             )
         )
-        log.info(
-            "[agent] calling LLM with %d messages (counters: context_store=%d search=%d done=%s)",
-            len(state["messages"]) + 1,
-            state["context_store_calls"],
-            state["search_calls"],
-            state["agent_done"],
-        )
+        prompt = [system, *state["messages"]]
         get_stream_writer()({"type": "status", "phase": "thinking"})
         start = time.monotonic()
         try:
-            response = await asyncio.wait_for(llm.ainvoke([system, *state["messages"]]), llm_timeout)
+            response = await asyncio.wait_for(llm.ainvoke(prompt), llm_timeout)
         except TimeoutError:
-            log.error("[agent] LLM call TIMED OUT after %.1fs", time.monotonic() - start)
+            elapsed = time.monotonic() - start
+            log_event(
+                "llm_timeout", f"LLM call timed out after {elapsed:.1f}s", level=logging.ERROR, **pos,
+                prompt=[log_message(m, tag) for m in prompt], elapsed=round(elapsed, 3),
+            )
             raise ModelNotRespondingError(not_responding_message(llm_timeout)) from None
-        except Exception:
-            log.exception("[agent] LLM call FAILED after %.1fs", time.monotonic() - start)
+        except Exception as exc:
+            elapsed = time.monotonic() - start
+            log_event(
+                "llm_error", f"LLM call failed after {elapsed:.1f}s: {type(exc).__name__}",
+                level=logging.ERROR, exc_info=True, **pos,
+                prompt=[log_message(m, tag) for m in prompt], elapsed=round(elapsed, 3),
+            )
             raise
         elapsed = time.monotonic() - start
         if response.tool_calls:
-            log.info(
-                "[agent] LLM responded in %.1fs with %d tool call(s): %s",
-                elapsed,
-                len(response.tool_calls),
-                [(c["name"], c["args"]) for c in response.tool_calls],
-            )
+            summary = f"{len(response.tool_calls)} tool call(s): {', '.join(c['name'] for c in response.tool_calls)}"
         else:
-            log.info(
-                "[agent] LLM responded in %.1fs with final answer (%d chars): %s",
-                elapsed,
-                len(str(response.content)),
-                preview(response.content),
-            )
+            summary = f"final answer ({len(text_of(response.content))} chars)"
+        log_event(
+            "llm_call",
+            f"LLM responded in {elapsed:.1f}s with {summary} ({len(prompt)} prompt messages)",
+            **pos,
+            elapsed=round(elapsed, 3),
+            prompt=[log_message(m, tag) for m in prompt],
+            response=log_message(response, tag),
+            counters={
+                "context_store": state["context_store_calls"],
+                "search": state["search_calls"],
+                "agent_done": state["agent_done"],
+            },
+        )
         return {"messages": [response]}
 
     # Async so MCP-backed tools (coroutine-only) work; local sync tools are
     # fine too — ainvoke runs them in an executor.
-    async def tools_node(state: AgentState):
+    async def tools_node(state: AgentState, config: RunnableConfig):
+        pos = graph_position(config)
+        tag = state["service_tag"]
         last = state["messages"][-1]
         counters = {
             "context_store": state["context_store_calls"],
@@ -110,31 +144,28 @@ def build_graph(model=None, tools=None, llm_timeout=None, profile_store=None):
         }
         results = []
         state_updates = {}
+
+        def reject(call, content, reason):
+            log_event(
+                "tool_rejected", f"rejected {call['name']}: {reason}", level=logging.WARNING, **pos,
+                tool=call["name"], tool_call_id=call["id"], args=redact_args(call["args"], tag),
+                reason=reason, result=redact_user_state(content, tag),
+            )
+            results.append(ToolMessage(content=content, name=call["name"], tool_call_id=call["id"]))
+
         for call in last.tool_calls:
             name = call["name"]
             if name not in tools_by_name:
-                log.warning("[tools] REJECTED unknown tool %r", name)
-                results.append(
-                    ToolMessage(
-                        content=f"ERROR: unknown tool {name!r}.",
-                        name=name,
-                        tool_call_id=call["id"],
-                    )
-                )
+                reject(call, f"ERROR: unknown tool {name!r}.", "unknown tool")
                 continue
             # Hard enforcement: counters cover prior turns, and incrementing
             # inside this loop also rejects duplicates within one message.
             if counters[name] >= 1:
-                log.warning("[tools] REJECTED duplicate call to %s (counter already %d)", name, counters[name])
-                results.append(
-                    ToolMessage(
-                        content=(
-                            f"ERROR: {name} may only be called once per session; "
-                            "you already have its result. Proceed with what you have."
-                        ),
-                        name=name,
-                        tool_call_id=call["id"],
-                    )
+                reject(
+                    call,
+                    f"ERROR: {name} may only be called once per session; "
+                    "you already have its result. Proceed with what you have.",
+                    f"duplicate call (counter already {counters[name]})",
                 )
                 continue
             # Trust boundary: the LLM wrote these arguments. Validate before
@@ -142,30 +173,19 @@ def build_graph(model=None, tools=None, llm_timeout=None, profile_store=None):
             try:
                 validate_tool_args(call["args"])
             except InvalidToolArgs as exc:
-                log.warning("[tools] REJECTED %s: invalid arguments (%s)", name, exc)
-                results.append(
-                    ToolMessage(
-                        content=f"ERROR: invalid arguments for {name}: {exc}",
-                        name=name,
-                        tool_call_id=call["id"],
-                    )
-                )
+                reject(call, f"ERROR: invalid arguments for {name}: {exc}", "invalid arguments")
                 continue
             get_stream_writer()({"type": "status", "phase": "calling_tool", "tool": name})
-            log.info("[tools] executing %s with args %s", name, call["args"])
             start = time.monotonic()
             try:
                 output = await tools_by_name[name].ainvoke(call["args"])
-            except Exception:
-                log.exception("[tools] %s FAILED after %.1fs", name, time.monotonic() - start)
+            except Exception as exc:
+                log_event(
+                    "tool_error", f"{name} failed after {time.monotonic() - start:.1f}s: {type(exc).__name__}",
+                    level=logging.ERROR, exc_info=True, **pos,
+                    tool=name, tool_call_id=call["id"], args=redact_args(call["args"], tag),
+                )
                 raise
-            log.info(
-                "[tools] %s returned %d chars in %.1fs: %s",
-                name,
-                len(str(output)),
-                time.monotonic() - start,
-                preview(output, 120),
-            )
             counters[name] += 1
             content = text_of(output)
             if name == "context_store" and profile_store is not None:
@@ -174,13 +194,19 @@ def build_graph(model=None, tools=None, llm_timeout=None, profile_store=None):
             output_keys = {"context_store": "customer_context", "search": "search_results"}
             if name in output_keys:
                 state_updates[output_keys[name]] = content
+            elapsed = time.monotonic() - start
+            log_event(
+                "tool_call", f"{name} returned {len(content)} chars in {elapsed:.1f}s", **pos,
+                tool=name, tool_call_id=call["id"], args=redact_args(call["args"], tag),
+                elapsed=round(elapsed, 3), result=redact_user_state(content, tag),
+            )
             results.append(ToolMessage(content=content, name=name, tool_call_id=call["id"]))
         agent_done = counters["context_store"] == 1 and counters["search"] == 1
-        log.info(
-            "[tools] done — counters: context_store=%d search=%d agent_done=%s",
-            counters["context_store"],
-            counters["search"],
-            agent_done,
+        log_event(
+            "tools_done",
+            f"counters: context_store={counters['context_store']} search={counters['search']} agent_done={agent_done}",
+            **pos,
+            counters={**counters, "agent_done": agent_done},
         )
         return {
             "messages": results,
@@ -190,33 +216,39 @@ def build_graph(model=None, tools=None, llm_timeout=None, profile_store=None):
             **state_updates,
         }
 
-    def action(state: AgentState):
+    def action(state: AgentState, config: RunnableConfig):
         # Dummy action, fired exactly once when both tool outputs are in.
         # Placeholder for a real post-context step (e.g. the §10 write-back).
-        log.info("[action] both tool outputs populated — running dummy action")
+        pos = graph_position(config)
         print("=== ACTION: customer_context ===")
         print(state["customer_context"])
         print("=== ACTION: search_results ===")
         print(state["search_results"])
-        if profile_store is not None:
+        saved = profile_store is not None
+        if saved:
             profile_store.record(state["service_tag"], state["visit_id"], state["customer_context"])
-            log.info("[action] saved customer profile")
+        log_event(
+            "action",
+            "both tool outputs populated; ran action" + ("; saved customer profile" if saved else ""),
+            **pos,
+            profile_saved=saved,
+        )
         return {"action_taken": True}
 
-    def route_after_tools(state: AgentState):
+    def route_after_tools(state: AgentState, config: RunnableConfig):
         both_populated = bool(state["customer_context"]) and bool(state["search_results"])
-        if both_populated and not state["action_taken"]:
-            log.info("[router] both tool outputs populated -> action")
-            return "action"
-        return "agent"
+        decision = "action" if both_populated and not state["action_taken"] else "agent"
+        log_event("route", f"tools -> {decision}", **graph_position(config), decision=decision)
+        return decision
 
-    def route(state: AgentState):
+    def route(state: AgentState, config: RunnableConfig):
         last = state["messages"][-1]
-        if getattr(last, "tool_calls", None) and not state["agent_done"]:
-            log.info("[router] tool calls pending and not done -> tools")
-            return "tools"
-        log.info("[router] -> END (agent_done=%s)", state["agent_done"])
-        return END
+        decision = "tools" if getattr(last, "tool_calls", None) and not state["agent_done"] else END
+        log_event(
+            "route", f"agent -> {decision} (agent_done={state['agent_done']})",
+            **graph_position(config), decision=decision,
+        )
+        return decision
 
     builder = StateGraph(AgentState)
     builder.add_node("agent", agent)

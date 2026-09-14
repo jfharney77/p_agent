@@ -3,10 +3,9 @@ import os
 from dotenv import load_dotenv
 from langchain.chat_models import init_chat_model
 
-from agent_logging import get_agent_logger
+from agent_logging import log_event
 
 load_dotenv()
-log = get_agent_logger()
 
 
 def get_model():
@@ -25,10 +24,12 @@ def get_model():
         base_url = os.getenv("OLLAMA_BASE_URL")
         if base_url:
             kwargs["base_url"] = base_url
-        log.info(
-            "[llm] provider=ollama model=%s base_url=%s",
-            os.getenv("OLLAMA_MODEL", "qwen2.5"),
-            base_url or "default (http://localhost:11434)",
+        log_event(
+            "llm_config",
+            f"provider=ollama model={os.getenv('OLLAMA_MODEL', 'qwen2.5')}",
+            provider="ollama",
+            model=os.getenv("OLLAMA_MODEL", "qwen2.5"),
+            base_url=base_url or "default (http://localhost:11434)",
         )
         return init_chat_model(
             os.getenv("OLLAMA_MODEL", "qwen2.5"),
@@ -40,7 +41,7 @@ def get_model():
     if provider == "openai":
         if not os.getenv("OPENAI_API_KEY"):
             raise ValueError("LLM_PROVIDER=openai but OPENAI_API_KEY is not set in the environment/.env")
-        log.info("[llm] provider=openai model=%s", os.getenv("OPENAI_MODEL", "gpt-4o-mini"))
+        log_event("llm_config", "provider=openai", provider="openai", model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"))
         return init_chat_model(
             os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
             model_provider="openai",
@@ -50,7 +51,10 @@ def get_model():
     if provider == "anthropic":
         if not os.getenv("ANTHROPIC_API_KEY"):
             raise ValueError("LLM_PROVIDER=anthropic but ANTHROPIC_API_KEY is not set in the environment/.env")
-        log.info("[llm] provider=anthropic model=%s", os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5"))
+        log_event(
+            "llm_config", "provider=anthropic", provider="anthropic",
+            model=os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5"),
+        )
         return init_chat_model(
             os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5"),
             model_provider="anthropic",

@@ -67,10 +67,48 @@ is written to browser storage; reloading the page clears it.
 
 ## Logs
 
-`logs/agent.log` (rotating, 5 MB x 4 files) records each run's activity,
-including the service tag, visit ID, a preview of the customer's message,
-and previews of tool output and the model's answer. Entries age out only by
-rotation, and deleting a profile does not remove them.
+### Structured run log
+
+`logs/agent.jsonl` (rotating, 5 MB x 4 files: `agent.jsonl`, `.1`, `.2`,
+`.3`; override with `AGENT_LOG_FILE`). One JSON object per line, written by
+`agent_logging.py`. It exists so a bad answer can be diagnosed from the log
+alone (`scripts/replay.py <run_id>`).
+
+| Field | Customer data it holds | Redaction |
+|---|---|---|
+| `subject` | Pseudonymous customer id: the same hash that names the profile file | None needed; not reversible without the service tag |
+| `data.customer_message` (`run_start`) | The customer's message as typed | Service tag masked as `[service_tag]` |
+| `data.visit_id`, `begin_date`, `end_date` | Session parameters | None |
+| `data.prompt`, `data.response` (`llm_call`) | Every message sent to the model and its reply, including the context store output (journey events) | Service tag masked; every profile field value replaced with `[redacted]`; removed fields are absent because they never reached the model |
+| `data.args`, `data.result` (`tool_call`) | Tool arguments and full tool output | Same as above |
+| `data.response` (`run_end`) | The final answer | Service tag masked. The answer can still restate a profile value in prose, which redaction does not catch |
+
+Retention: rotation only. With the default sizes the log holds the most
+recent ~20 MB of runs.
+
+Deletion: `DELETE /api/profile/{service_tag}` ("Delete everything" in the
+UI) also deletes every log entry with that customer's `subject`, in all four
+files, and returns `log_entries_removed`. Removing a single field does not
+rewrite old log entries; its value was already redacted there.
+
+### Console and service logs
+
+`logs/backend.log`, `logs/mcp.log`, and `logs/frontend.log` capture each
+service's console when started by `scripts/start_all.sh`. They are not
+covered by deletion. The agent logger's console lines carry run id, node,
+step, tool names, counts, and timings, but no customer content. Two sources
+do write customer data there:
+
+- the graph's `action` node prints the full, unredacted `customer_context`
+  and `search_results` to stdout (the placeholder action from
+  `personalization-agent-spec.md` §10);
+- uvicorn's access log records request paths, which include the service tag
+  for `/api/profile/{service_tag}` calls.
+
+Clear these files by hand, or remove the prints and disable the access log,
+if that matters for a deployment. `logs/agent.log` from before the
+structured log may also still hold unredacted run text; see
+`DEFERRED_ACTIONS.md`.
 
 ## Not covered here
 

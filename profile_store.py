@@ -97,6 +97,38 @@ def check_service_tag(service_tag) -> str:
         raise InvalidToolArgs("service_tag must be 5-7 letters or digits") from None
 
 
+def subject_id(service_tag) -> str:
+    """Stable pseudonymous id for one customer: names their profile file and
+    tags their log entries, so both can be found and deleted together."""
+    return hashlib.sha256(check_service_tag(service_tag).encode()).hexdigest()[:32]
+
+
+def redact_user_state(text: str, service_tag: str | None) -> str:
+    """Mask customer state for logs: profile field values and the service tag.
+
+    Field names stay so a trace still shows what the model was told about;
+    the values (docs/data.md, "Saved profile") do not.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    out = []
+    in_section = False
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("--") or stripped.startswith("==="):
+            in_section = stripped in PROFILE_SECTIONS
+        elif in_section:
+            match = FIELD_LINE.match(line)
+            if match:
+                ending = "\n" if line.endswith("\n") else ""
+                line = f"{line[:match.start(2)]}[redacted]{ending}"
+        out.append(line)
+    redacted = "".join(out)
+    if service_tag:
+        redacted = re.sub(re.escape(service_tag), "[service_tag]", redacted, flags=re.IGNORECASE)
+    return redacted
+
+
 class ProfileStore:
     def __init__(self, root: Path | None = None, retention: int | None = None, clock=_now):
         self.root = Path(root) if root is not None else default_profile_dir()
@@ -104,8 +136,7 @@ class ProfileStore:
         self.clock = clock
 
     def _path(self, service_tag: str) -> Path:
-        digest = hashlib.sha256(check_service_tag(service_tag).encode()).hexdigest()[:32]
-        return self.root / f"{digest}.json"
+        return self.root / f"{subject_id(service_tag)}.json"
 
     def _load(self, service_tag: str) -> dict | None:
         path = self._path(service_tag)
