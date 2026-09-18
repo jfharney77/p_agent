@@ -101,3 +101,12 @@ uv run python scripts/replay.py 3f9c2a1b --state-json state.json
 ```
 
 The `--state-json` output loads in the Context Visualizer.
+
+## Related project
+
+[`../personalization`](../personalization) is a catalog of ten LangGraph
+workflow patterns built on the same customer-support problem. Use it as a list
+of possible extensions, such as human approval before sending (workflow 6) or a
+critic that sends drafts back for revision (workflow 3). It shares no code with
+this project: copy a pattern over and adapt it to the MCP tools rather than
+importing it.
