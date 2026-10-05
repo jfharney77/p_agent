@@ -47,3 +47,7 @@ Unit tests must use a fake/scripted chat model (LangChain `GenericFakeChatModel`
 ## Scope discipline
 
 v1 is intentionally generic. Do not add structured tool outputs, real backends, or extra tools — §10 lists these as future hooks to not preclude, but not build.
+
+## Related project
+
+`../personalization` is a separate repo: a catalog of ten LangGraph workflow patterns over the same support problem, written as a pattern study. Workflow 9 (`w09_deflection_agent`) has the same shape as this agent's graph. The two share no code, and this project must not import from it — its tools (`get_customer_interactions`, `semantic_search_content`) and Claude-only model setup don't match the MCP tools or `llm.py` provider selection here. To adopt a pattern (e.g. workflow 6's human approval, workflow 3's critic loop), copy it over and adapt it, subject to the scope rule above.
